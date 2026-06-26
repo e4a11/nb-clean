@@ -1,0 +1,5 @@
+[clean]
+drop_outputs = true
+drop_execution_count = true
+drop_metadata = false
+skip_tags = ["keep-output"]
