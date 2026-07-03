@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: nb-clean [--config PATH] [--check] NOTEBOOK...
+
+Remove outputs and execution counts from Jupyter notebooks.
+The default config path is nb-clean.toml in the current directory.
+USAGE
+}
+
+config_path='nb-clean.toml'
+check_only=0
+notebooks=()
+
+while (($# > 0)); do
+  case "$1" in
+    --config)
+      if (($# < 2)); then
+        echo 'nb-clean: --config needs a path' >&2
+        exit 2
+      fi
+      config_path="$2"
+      shift 2
+      ;;
+    --check)
+      check_only=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while (($# > 0)); do
+        notebooks+=("$1")
+        shift
+      done
+      ;;
+    -*)
+      echo "nb-clean: unknown option: $1" >&2
+      exit 2
+      ;;
+    *)
+      notebooks+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if ((${#notebooks[@]} == 0)); then
+  usage >&2
+  exit 2
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo 'nb-clean: python3 is required' >&2
+  exit 127
+fi
+
+python3 - "$config_path" "$check_only" "${notebooks[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+
+def load_config(path):
+    defaults = {
+        'drop_outputs': True,
+        'drop_execution_count': True,
+        'drop_metadata': False,
+        'skip_tags': [],
+    }
+    if not path.exists():
+        return defaults
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        raise SystemExit('python3.11 or newer is required for TOML config')
+    data = tomllib.loads(path.read_text(encoding='utf-8'))
+    section = data.get('clean', {})
+    if not isinstance(section, dict):
+        raise SystemExit('nb-clean.toml: [clean] must be a table')
+    config = defaults.copy()
+    for key in ('drop_outputs', 'drop_execution_count', 'drop_metadata'):
+        if key in section:
+            if not isinstance(section[key], bool):
+                raise SystemExit(f'nb-clean.toml: {key} must be true or false')
+            config[key] = section[key]
+    if 'skip_tags' in section:
+        tags = section['skip_tags']
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            raise SystemExit('nb-clean.toml: skip_tags must be a list of strings')
+        config['skip_tags'] = tags
+    return config
+
+
+def cell_tags(cell):
+    metadata = cell.get('metadata')
+    if not isinstance(metadata, dict):
+        return []
+    tags = metadata.get('tags', [])
+    if not isinstance(tags, list):
+        return []
+    return [tag for tag in tags if isinstance(tag, str)]
+
+
+def clean_notebook(notebook, config):
+    if not isinstance(notebook, dict) or not isinstance(notebook.get('cells'), list):
+        raise ValueError('notebook must contain a cells array')
+    changed = False
+    outputs_removed = 0
+    counts_removed = 0
+    for cell in notebook['cells']:
+        if not isinstance(cell, dict) or cell.get('cell_type') != 'code':
+            continue
+        if any(tag in config['skip_tags'] for tag in cell_tags(cell)):
+            continue
+        if config['drop_outputs']:
+            outputs = cell.get('outputs')
+            if outputs:
+                outputs_removed += len(outputs)
+                cell['outputs'] = []
+                changed = True
+            elif outputs is None:
+                cell['outputs'] = []
+                changed = True
+        if config['drop_execution_count'] and cell.get('execution_count') is not None:
+            cell['execution_count'] = None
+            counts_removed += 1
+            changed = True
+        if config['drop_metadata'] and cell.get('metadata'):
+            cell['metadata'] = {}
+            changed = True
+    return changed, outputs_removed, counts_removed
+
+
+def main():
+    config_path = Path(sys.argv[1])
+    check_only = sys.argv[2] == '1'
+    notebooks = [Path(value) for value in sys.argv[3:]]
+    config = load_config(config_path)
+    reports = []
+    dirty = False
+    for notebook_path in notebooks:
+        try:
+            notebook = json.loads(notebook_path.read_text(encoding='utf-8'))
+            changed, outputs_removed, counts_removed = clean_notebook(notebook, config)
+            if changed and not check_only:
+                notebook_path.write_text(
+                    json.dumps(notebook, indent=1, ensure_ascii=False) + chr(10),
+                    encoding='utf-8',
+                )
+            if changed:
+                dirty = True
+            reports.append(
+                {
+                    'notebook': str(notebook_path),
+                    'changed': changed,
+                    'cells': len(notebook.get('cells', [])),
+                    'outputs_removed': outputs_removed,
+                    'execution_counts_removed': counts_removed,
+                }
+            )
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f'nb-clean: {notebook_path}: {exc}', file=sys.stderr)
+            return 2
+    print(json.dumps(reports, indent=2))
+    if check_only and dirty:
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+PY
