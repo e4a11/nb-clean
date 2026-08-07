@@ -6,6 +6,7 @@ A small bash entry point that removes outputs and execution counts from Jupyter 
 
 ```sh
 bin/nb-clean notebooks/demo.ipynb
+bin/nb-clean --check notebooks/demo.ipynb
 ```
 
 Run tests with `bash tests/test_nb_clean.sh`.
